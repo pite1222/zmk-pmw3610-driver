@@ -404,6 +404,12 @@ static void pmw3610_async_init(struct k_work *work) {
     struct pixart_data *data = CONTAINER_OF(work2, struct pixart_data, init_work);
     const struct device *dev = data->dev;
 
+    /* If PM-suspended mid-init, stop issuing SPI steps. RESUME reschedules
+     * this work when the device is brought back (ready is still false). */
+    if (data->suspended) {
+        return;
+    }
+
     LOG_INF("PMW3610 async init step %d", data->async_init_step);
 
     data->err = async_init_fn[data->async_init_step](dev);
@@ -415,7 +421,12 @@ static void pmw3610_async_init(struct k_work *work) {
         if (data->async_init_step == ASYNC_INIT_STEP_COUNT) {
             data->ready = true; // sensor is ready to work
             LOG_INF("PMW3610 initialized");
-            pmw3610_set_interrupt(dev, true);
+            /* Don't arm the motion IRQ if we were PM-suspended mid-init: its
+             * level-active line is a System OFF wake source. Init still
+             * completes (ready=true), so a later resume works normally. */
+            if (!data->suspended) {
+                pmw3610_set_interrupt(dev, true);
+            }
         } else {
             k_work_schedule(&data->init_work, K_MSEC(async_init_delay[data->async_init_step]));
         }
@@ -517,6 +528,12 @@ static void pmw3610_gpio_callback(const struct device *gpiob, struct gpio_callba
 static void pmw3610_work_callback(struct k_work *work) {
     struct pixart_data *data = CONTAINER_OF(work, struct pixart_data, trigger_work);
     const struct device *dev = data->dev;
+    /* If PM-suspended (entering soft-off), do no sensor SPI work and do not
+     * re-arm the motion IRQ — its level-active line is a System OFF wake source
+     * that would immediately wake the MCU back up. */
+    if (data->suspended) {
+        return;
+    }
     pmw3610_report_data(dev);
     pmw3610_set_interrupt(dev, true);
 }
@@ -650,19 +667,62 @@ static const struct sensor_driver_api pmw3610_driver_api = {
     .attr_set = pmw3610_alt_attr_set,
 };
 
-// #if IS_ENABLED(CONFIG_PM_DEVICE)
-// static int pmw3610_pm_action(const struct device *dev, enum pm_device_action action) {
-//     switch (action) {
-//     case PM_DEVICE_ACTION_SUSPEND:
-//         return pmw3610_set_interrupt(dev, false);
-//     case PM_DEVICE_ACTION_RESUME:
-//         return pmw3610_set_interrupt(dev, true);
-//     default:
-//         return -ENOTSUP;
-//     }
-// }
-// #endif // IS_ENABLED(CONFIG_PM_DEVICE)
-// PM_DEVICE_DT_INST_DEFINE(n, pmw3610_pm_action);
+#if IS_ENABLED(CONFIG_PM_DEVICE)
+static int pmw3610_pm_action(const struct device *dev, enum pm_device_action action) {
+    struct pixart_data *data = dev->data;
+
+    switch (action) {
+    case PM_DEVICE_ACTION_SUSPEND: {
+        /* The MOTION (irq-gpios) interrupt is level-active, i.e. a GPIO
+         * SENSE/DETECT line on nRF, which is a System OFF wake source. ZMK
+         * soft-off (sys_poweroff) on the central half would be woken again
+         * immediately by the trackball, so the keyboard never sleeps. Disable
+         * it, and make sure no in-flight/queued motion work re-arms it:
+         *   1. set suspended so the motion work callback and the async-init
+         *      completion both skip re-arming the IRQ,
+         *   2. wait out any running trigger_work and init_work step,
+         *   3. only then disable the IRQ, so it ends up disabled for good.
+         * SPI is not touched here: ZMK suspends the SPI controller before this
+         * device in its forward pass, so a register write (e.g. clearing
+         * force-awake for extra power saving) would fail — deferred. */
+        struct k_work_sync sync;
+        data->suspended = true;
+        /* Drain any queued/running trigger_work FIRST: a worker that passed the
+         * suspended check before the flag was set could otherwise re-arm the IRQ
+         * via its set_interrupt(true) after we disable it. With the flag now set,
+         * such a worker won't re-arm on its next run, and we disable the IRQ LAST
+         * so it is guaranteed off on return; any stray ISR-queued work is a no-op
+         * thanks to the suspended guard. */
+        k_work_cancel_sync(&data->trigger_work, &sync);
+        /* Same for async init: the top-of-handler suspended guard stops the
+         * step chain, and this waits out any step already running so it can't
+         * re-arm the IRQ after we disable it below. */
+        k_work_cancel_delayable_sync(&data->init_work, &sync);
+        int err = pmw3610_set_interrupt(dev, false);
+        if (err) {
+            /* Suspend failed: ZMK won't mark us suspended nor call RESUME, so
+             * roll the flag back or we'd ignore motion/init until reboot. */
+            data->suspended = false;
+        }
+        return err;
+    }
+    case PM_DEVICE_ACTION_RESUME:
+        data->suspended = false;
+        if (!data->ready) {
+            /* Suspended mid-init: resume the interrupted sequence, re-applying
+             * the current step's required minimum delay (power-up/self-test
+             * timings) rather than running it immediately. It arms the IRQ
+             * itself on completion. */
+            k_work_schedule(&data->init_work,
+                            K_MSEC(async_init_delay[data->async_init_step]));
+            return 0;
+        }
+        return pmw3610_set_interrupt(dev, true);
+    default:
+        return -ENOTSUP;
+    }
+}
+#endif // IS_ENABLED(CONFIG_PM_DEVICE)
 
 #define PMW3610_SPI_MODE (SPI_OP_MODE_MASTER | SPI_WORD_SET(8) | SPI_MODE_CPOL | \
                         SPI_MODE_CPHA | SPI_TRANSFER_MSB)
@@ -682,8 +742,9 @@ static const struct sensor_driver_api pmw3610_driver_api = {
         .force_awake = DT_PROP(DT_DRV_INST(n), force_awake),                                       \
         .force_awake_4ms_mode = DT_PROP(DT_DRV_INST(n), force_awake_4ms_mode),                     \
     };                                                                                             \
-    DEVICE_DT_INST_DEFINE(n, pmw3610_init, NULL, &data##n, &config##n, POST_KERNEL,                \
-                          CONFIG_INPUT_PMW3610_INIT_PRIORITY, &pmw3610_driver_api);
+    PM_DEVICE_DT_INST_DEFINE(n, pmw3610_pm_action);                                                \
+    DEVICE_DT_INST_DEFINE(n, pmw3610_init, PM_DEVICE_DT_INST_GET(n), &data##n, &config##n,         \
+                          POST_KERNEL, CONFIG_INPUT_PMW3610_INIT_PRIORITY, &pmw3610_driver_api);
 
 DT_INST_FOREACH_STATUS_OKAY(PMW3610_DEFINE)
 

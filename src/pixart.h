@@ -34,6 +34,7 @@ struct pixart_data {
 
     bool                         ready; // whether init is finished successfully
     int                          err; // error code during async init
+    bool                         suspended; // PM suspended: don't re-arm the motion IRQ
 };
 
 // device config data structure
