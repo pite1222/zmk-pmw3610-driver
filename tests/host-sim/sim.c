@@ -34,6 +34,9 @@ static struct {
     bool bus_float;     /* reads return 0xFF, writes lost */
     int drop_res_step;  /* drop the next N RES_STEP writes */
     int resets;         /* power-on resets seen (power-up command or injected) */
+    int fail_page0_restore; /* fail the next N "page 1 -> page 0" writes */
+    int fail_page1_select;  /* fail the next N "page 0 -> page 1" writes */
+    int fail_read_reg;      /* register whose next single read fails (-1 = none) */
 } S;
 
 static void sensor_power_on(void) {
@@ -137,6 +140,10 @@ int spi_transceive_dt(const struct spi_dt_spec *s, const struct spi_buf_set *tx,
         return -EIO;
     }
     uint8_t addr = *(uint8_t *)tx->buffers[0].buf;
+    if (S.fail_read_reg >= 0 && addr == S.fail_read_reg && S.page == 0) {
+        S.fail_read_reg = -1;
+        return -EIO;
+    }
     sensor_read(addr, rx->buffers[1].buf, rx->buffers[1].len);
     return 0;
 }
@@ -147,6 +154,14 @@ int spi_write_dt(const struct spi_dt_spec *s, const struct spi_buf_set *tx) {
         return -EIO;
     }
     uint8_t *b = tx->buffers[0].buf;
+    if ((b[0] & 0x7F) == 0x7F && b[1] == 0x00 && S.fail_page0_restore > 0) {
+        S.fail_page0_restore--;
+        return -EIO;
+    }
+    if ((b[0] & 0x7F) == 0x7F && b[1] == 0xFF && S.fail_page1_select > 0) {
+        S.fail_page1_select--;
+        return -EIO;
+    }
     sensor_write(b[0], b[1]);
     return 0;
 }
@@ -291,6 +306,7 @@ static void boot(uint8_t res_default) {
     S.def_run_ds = 0x04;
     S.def_rest1_ds = 0x0F;
     S.def_rest3_rate = 0x32;
+    S.fail_read_reg = -1;
     sensor_power_on();
     memset(&data0, 0, sizeof(data0));
     for (int i = 0; i < nworks; i++) {
@@ -316,7 +332,7 @@ static void sc_boot_and_studio_cpi_before_ready(void) {
     run_until(50);
     expect(!data0.ready && studio_cpi(1200) == 0, n, "Studio CPI before ready is accepted");
     run_until(1000);
-    expect(data0.ready && data0.baseline_valid && data0.res_step_verified, n,
+    expect(data0.ready && data0.baseline_mask == 0x7 && data0.res_step_verified, n,
            "init done, baseline captured, RES_STEP verified");
     expect(S.page1[PMW3610_REG_RES_STEP_PAGE1] == (0x40 | 6), n,
            "RES_STEP = INV_X | 1200 CPI (deferred Studio CPI applied)");
@@ -481,7 +497,7 @@ static void sc_reinit_fails(void) {
     S.self_test_fail = false;
     usb_event();
     run_until(sim_now + 3000);
-    expect(!data0.ready, n, "(known) needs a reboot once init failed for good");
+    expect(data0.ready && direction_ok(1600), n, "a USB event after the fault clears retries");
 }
 
 static void sc_init_write_lost(void) {
@@ -525,6 +541,81 @@ static void sc_cpi_during_reinit(void) {
     expect(direction_ok(800), n, "applied when re-init finishes");
 }
 
+
+/* Codex review 2026-12-02, finding 1 */
+static void sc_page_restore_fails(void) {
+    const char *n = "page restore fails";
+    boot(0x86);
+    run_until(1000);
+    S.fail_page0_restore = 1;
+    usb_event();
+    run_until(sim_now + 2000);
+    expect(S.page == 0, n, "sensor left on page 0 after a failed restore write");
+    expect(direction_ok(1600), n, "tracking keeps working");
+    sensor_power_on();
+    usb_event();
+    run_until(sim_now + 2000);
+    expect(ev_count[PMW3610_ALT_RECOVERY_RESET] == 1, n, "later resets still detected");
+}
+
+/* finding 2 */
+static void sc_baseline_read_fails(void) {
+    const char *n = "baseline read fails";
+    boot(0x86);
+    S.fail_read_reg = PMW3610_REG_RUN_DOWNSHIFT; /* first read of it = the baseline read */
+    run_until(1000);
+    sensor_power_on();
+    usb_event();
+    run_until(sim_now + 2000);
+    expect(ev_count[PMW3610_ALT_RECOVERY_RESET] == 1, n, "reset still detected");
+    expect(direction_ok(1600), n, "direction restored");
+}
+
+static void sc_res_step_unverified(void) {
+    const char *n = "RES_STEP writes lost";
+    boot(0x86);
+    S.drop_res_step = 2; /* boot write and its rewrite both lost */
+    run_until(1000);
+    usb_event();
+    run_until(sim_now + 2000);
+    expect(direction_ok(1600), n, "USB check repairs the orientation");
+}
+
+/* finding 3 */
+static void sc_sleep_after_failed_step(void) {
+    const char *n = "soft-off mid re-init";
+    boot(0x86);
+    run_until(1000);
+    sensor_power_on();
+    usb_event();
+    run_until(sim_now + 300 + 10 + 200 + 50 - 1); /* just before the configure step */
+    S.fail_page1_select = 1;                      /* CPI write fails after PERFORMANCE */
+    run_until(sim_now + 5);
+    expect(!data0.ready && (S.page0[PMW3610_REG_PERFORMANCE] & 0xF0) == 0xF0, n,
+           "configure failed after force-awake was set");
+    activity(ZMK_ACTIVITY_SLEEP);
+    sim_pm0(&sim_dev0, PM_DEVICE_ACTION_SUSPEND);
+    expect((S.page0[PMW3610_REG_PERFORMANCE] & 0xF0) == 0, n,
+           "force-awake released before soft-off");
+}
+
+/* finding 4 */
+static void sc_cpi_after_terminal_failure(void) {
+    const char *n = "CPI after failed init";
+    boot(0x86);
+    run_until(1000);
+    sensor_power_on();
+    S.self_test_fail = true;
+    usb_event();
+    run_until(sim_now + 5000);
+    S.self_test_fail = false;
+    expect(studio_cpi(800) != 0, n, "Studio CPI reports failure while init is dead");
+    usb_event();
+    run_until(sim_now + 3000);
+    expect(data0.ready, n, "a USB event retries the init");
+    expect(direction_ok(1600), n, "previous CPI kept");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     sim_verbose = argc > 1;
@@ -541,6 +632,11 @@ int main(int argc, char **argv) {
     sc_init_write_lost();
     sc_suspend_during_reinit();
     sc_cpi_during_reinit();
+    sc_page_restore_fails();
+    sc_baseline_read_fails();
+    sc_res_step_unverified();
+    sc_sleep_after_failed_step();
+    sc_cpi_after_terminal_failure();
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures,
            failures == 1 ? "" : "s");
     return failures != 0;

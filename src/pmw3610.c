@@ -125,6 +125,39 @@ static int pmw3610_write(const struct device *dev, uint8_t reg, uint8_t val) {
     return 0;
 }
 
+/* Select page 0 (SPI clock must be on). Retried: staying on page 1 would make
+ * motion bursts and every later check read the wrong registers. */
+static int pmw3610_select_page0(const struct device *dev) {
+    struct pixart_data *data = dev->data;
+    int err = 0;
+
+    for (int i = 0; i < 3; i++) {
+        err = pmw3610_write_reg(dev, PMW3610_REG_SPI_PAGE0, 0x00);
+        if (!err) {
+            break;
+        }
+    }
+    data->page_unknown = err != 0;
+    if (err) {
+        LOG_ERR("Cannot return to register page 0 (%d)", err);
+    }
+    return err;
+}
+
+/* Called with data->lock held before page-0 accesses. */
+static int pmw3610_ensure_page0(const struct device *dev) {
+    struct pixart_data *data = dev->data;
+
+    if (likely(!data->page_unknown)) {
+        return 0;
+    }
+    pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_ENABLE);
+    k_sleep(K_USEC(T_CLOCK_ON_DELAY_US));
+    int err = pmw3610_select_page0(dev);
+    pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_DISABLE);
+    return err;
+}
+
 /* RES_STEP lives in page 1: select page 1, read, and always return to page 0. */
 static int pmw3610_read_res_step(const struct device *dev, uint8_t *value) {
     struct pixart_data *data = dev->data;
@@ -139,7 +172,7 @@ static int pmw3610_read_res_step(const struct device *dev, uint8_t *value) {
     if (!err) {
         err = pmw3610_read_reg(dev, PMW3610_REG_RES_STEP_PAGE1, value);
     }
-    int err2 = pmw3610_write_reg(dev, PMW3610_REG_SPI_PAGE0, 0x00);
+    int err2 = pmw3610_select_page0(dev);
     pmw3610_write_reg(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_DISABLE);
     k_mutex_unlock(&data->lock);
 
@@ -210,6 +243,7 @@ static int pmw3610_set_cpi(const struct device *dev, uint32_t cpi,
         err = pmw3610_write_reg(dev, addr[i], data[i]);
         if (err) {
             LOG_ERR("Burst write failed on SPI write (data)");
+            pmw3610_select_page0(dev);
             break;
         }
     }
@@ -231,6 +265,8 @@ static int pmw3610_apply_cpi(const struct device *dev, uint32_t cpi) {
     return pmw3610_set_cpi(dev, cpi, config->swap_xy, config->inv_x, config->inv_y);
 }
 
+static void pmw3610_note_written(const struct device *dev, uint8_t reg, uint8_t value);
+
 /* Set sampling rate in each mode (in ms) */
 static int pmw3610_set_sample_time(const struct device *dev, uint8_t reg_addr, uint32_t sample_time) {
     uint32_t maxtime = 2550;
@@ -247,6 +283,8 @@ static int pmw3610_set_sample_time(const struct device *dev, uint8_t reg_addr, u
     int err = pmw3610_write(dev, reg_addr, value);
     if (err) {
         LOG_ERR("Failed to change sample time");
+    } else {
+        pmw3610_note_written(dev, reg_addr, value);
     }
 
     return err;
@@ -307,6 +345,8 @@ static int pmw3610_set_downshift_time(const struct device *dev, uint8_t reg_addr
     int err = pmw3610_write(dev, reg_addr, value);
     if (err) {
         LOG_ERR("Failed to change downshift time");
+    } else {
+        pmw3610_note_written(dev, reg_addr, value);
     }
 
     return err;
@@ -419,20 +459,40 @@ static int pmw3610_read_check_regs(const struct device *dev, uint8_t regs[]) {
     return 0;
 }
 
-/* Record what the sensor holds right after configuration, so later checks
- * compare against read-back values instead of assumed register semantics. */
+static void pmw3610_note_written(const struct device *dev, uint8_t reg, uint8_t value) {
+    struct pixart_data *data = dev->data;
+
+    for (size_t i = 0; i < ARRAY_SIZE(reset_check_regs); i++) {
+        if (reset_check_regs[i] == reg) {
+            data->baseline[i] = value;
+            data->baseline_mask |= BIT(i);
+        }
+    }
+}
+
+/* After configuration: drop check registers that read back differently from
+ * what was written (unexpected register semantics), and verify RES_STEP,
+ * rewriting it once if the boot write was lost. A failed read keeps the
+ * written value as the reference. */
 static void pmw3610_capture_baseline(const struct device *dev) {
     struct pixart_data *data = dev->data;
-    uint8_t res_step;
+    uint8_t value;
 
-    data->baseline_valid = pmw3610_read_check_regs(dev, data->baseline) == 0;
+    for (size_t i = 0; i < ARRAY_SIZE(reset_check_regs); i++) {
+        if ((data->baseline_mask & BIT(i)) &&
+            pmw3610_read_reg(dev, reset_check_regs[i], &value) == 0 && value != data->baseline[i]) {
+            LOG_WRN("Reg 0x%02x reads 0x%02x after writing 0x%02x; not used for reset check",
+                    reset_check_regs[i], value, data->baseline[i]);
+            data->baseline_mask &= ~BIT(i);
+        }
+    }
+
     data->res_step_verified = false;
-
     for (int i = 0; i < 2; i++) {
-        if (pmw3610_read_res_step(dev, &res_step) != 0) {
+        if (pmw3610_read_res_step(dev, &value) != 0) {
             break;
         }
-        if (res_step == data->res_step) {
+        if (value == data->res_step) {
             data->res_step_verified = true;
             if (i > 0) {
                 pmw3610_alt_recovery_notify(PMW3610_ALT_RECOVERY_RES_STEP,
@@ -440,17 +500,18 @@ static void pmw3610_capture_baseline(const struct device *dev) {
             }
             break;
         }
-        LOG_WRN("RES_STEP read back 0x%02x after init, wrote 0x%02x", res_step, data->res_step);
+        LOG_WRN("RES_STEP read back 0x%02x after init, wrote 0x%02x", value, data->res_step);
         if (i == 0 && pmw3610_apply_cpi(dev, data->cpi) != 0) {
             break;
         }
     }
 
-    LOG_INF("Reset check baseline %s: %02x %02x %02x, RES_STEP 0x%02x %s",
-            data->baseline_valid ? "ok" : "unreadable", data->baseline[0], data->baseline[1],
-            data->baseline[2], data->res_step, data->res_step_verified ? "verified" : "unverified");
+    LOG_INF("Reset check reference %02x %02x %02x (mask 0x%x), RES_STEP 0x%02x %s",
+            data->baseline[0], data->baseline[1], data->baseline[2], data->baseline_mask,
+            data->res_step, data->res_step_verified ? "verified" : "unverified");
 
     if (!data->res_step_verified) {
+        /* Later USB / wake checks still compare RES_STEP and re-init (bounded). */
         pmw3610_alt_recovery_notify(PMW3610_ALT_RECOVERY_FAILED, PMW3610_ALT_TRIGGER_INIT);
     }
 }
@@ -458,6 +519,9 @@ static void pmw3610_capture_baseline(const struct device *dev) {
 static int pmw3610_async_init_configure(const struct device *dev) {
     int err = 0;
     struct pixart_data *data = dev->data;
+
+    data->baseline_mask = 0;
+    data->page_unknown = false; // power-up reset selected page 0
 
     // clear motion registers first (required in datasheet)
     for (uint8_t reg = 0x02; (reg <= 0x05) && !err; reg++) {
@@ -596,7 +660,7 @@ static int pmw3610_count_changed(const struct device *dev, uint8_t regs[], int *
 
     *changed = 0;
     for (size_t i = 0; i < ARRAY_SIZE(reset_check_regs); i++) {
-        if (regs[i] != data->baseline[i]) {
+        if ((data->baseline_mask & BIT(i)) && regs[i] != data->baseline[i]) {
             (*changed)++;
         }
     }
@@ -613,8 +677,8 @@ static enum pmw3610_check_result pmw3610_check(const struct device *dev, bool wi
     uint8_t regs2[ARRAY_SIZE(reset_check_regs)];
     int changed, changed2;
 
-    if (!data->baseline_valid) {
-        return CHECK_OK;
+    if (pmw3610_ensure_page0(dev)) {
+        return CHECK_COMM_ERR;
     }
 
     if (pmw3610_count_changed(dev, regs, &changed)) {
@@ -640,7 +704,7 @@ static enum pmw3610_check_result pmw3610_check(const struct device *dev, bool wi
                 data->baseline[2]);
     }
 
-    if ((with_res_step || changed == 1) && data->res_step_verified) {
+    if (with_res_step || changed == 1) {
         uint8_t res_step, res_step2;
         if (pmw3610_read_res_step(dev, &res_step) || pmw3610_read_res_step(dev, &res_step2)) {
             return CHECK_COMM_ERR;
@@ -725,8 +789,13 @@ static void pmw3610_check_work_cb(struct k_work *work) {
 
     k_mutex_lock(&data->lock, K_FOREVER);
     if (!data->ready) {
-        /* Still in (re)init: retry later unless init has failed for good. */
-        if (data->recovering || !data->err) {
+        if (data->err && !data->recovering) {
+            /* Init failed for good earlier: USB / wake is a good moment to retry. */
+            if (!data->gave_up) {
+                pmw3610_start_recovery(dev, PMW3610_ALT_RECOVERY_RESET, data->check_trigger);
+            }
+        } else {
+            /* Still in (re)init: check once it is done. */
             k_work_schedule(&data->check_work, K_MSEC(RESET_CHECK_NOT_READY_RETRY_MS));
         }
     } else {
@@ -770,7 +839,11 @@ static int pmw3610_report_data(const struct device *dev) {
     int64_t now = k_uptime_get();
 #endif
 
-	int err = pmw3610_read(dev, PMW3610_REG_MOTION_BURST, buf, PMW3610_BURST_SIZE);
+    int err = pmw3610_ensure_page0(dev);
+    if (err) {
+        return err;
+    }
+	err = pmw3610_read(dev, PMW3610_REG_MOTION_BURST, buf, PMW3610_BURST_SIZE);
     if (err) {
         return err;
     }
@@ -976,6 +1049,8 @@ static int pmw3610_alt_attr_set(const struct device *dev, enum sensor_channel ch
         if ((cpi > PMW3610_MAX_CPI) || (cpi < PMW3610_MIN_CPI)) {
             LOG_ERR("CPI value %u out of range", cpi);
             err = -EINVAL;
+        } else if (!data->ready && data->err && !data->recovering) {
+            err = -EBUSY; // init failed and nothing is scheduled to apply it
         } else if (!data->ready) {
             /* (Re)init in progress: the configure step applies data->cpi. */
             LOG_INF("Sensor not ready; CPI %u will be applied at init", cpi);
@@ -1027,14 +1102,7 @@ static int pmw3610_alt_attr_set(const struct device *dev, enum sensor_channel ch
         err = -ENOTSUP;
     }
 
-#if IS_ENABLED(CONFIG_PMW3610_ALT_RESET_RECOVERY)
-    /* These attributes rewrite registers the reset check compares against. A
-     * re-init restores the Kconfig values, not these runtime ones. */
-    if (!err) {
-        data->baseline_valid = pmw3610_read_check_regs(dev, data->baseline) == 0;
-    }
-#endif
-
+    /* A re-init restores the Kconfig values of these, not the runtime ones. */
     k_mutex_unlock(&data->lock);
     return err;
 }
@@ -1149,10 +1217,9 @@ static int on_activity_state(const zmk_event_t *eh) {
 
         k_mutex_lock(&data->lock, K_FOREVER);
         data->perf_enabled = enable;
-        /* While (re)initializing, the configure step applies perf_enabled. */
-        if (data->ready) {
-            pmw3610_set_performance(dev, enable);
-        }
+        /* Also while (re)initializing: a failed re-init must not leave
+         * force-awake on into soft-off. The configure step re-applies it. */
+        pmw3610_set_performance(dev, enable);
         k_mutex_unlock(&data->lock);
 
 #if IS_ENABLED(CONFIG_PMW3610_ALT_RESET_RECOVERY)

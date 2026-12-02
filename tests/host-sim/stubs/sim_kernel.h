@@ -14,6 +14,7 @@
 #define Z_IS_ENABLED3(ignore_this, val, ...) val
 
 #define unlikely(x) (x)
+#define likely(x) (x)
 #undef __weak
 #define __weak __attribute__((weak))
 #define ARG_UNUSED(x) (void)(x)

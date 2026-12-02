@@ -42,8 +42,9 @@ struct pixart_data {
     bool                         perf_enabled; // last requested force-awake state
     uint8_t                      res_step; // RES_STEP value last written
     bool                         res_step_verified; // RES_STEP read-back matched at init
-    uint8_t                      baseline[3]; // page-0 config regs read back after init
-    bool                         baseline_valid;
+    uint8_t                      baseline[3]; // values written to the reset-check registers
+    uint8_t                      baseline_mask; // registers usable for the reset check
+    bool                         page_unknown; // a "back to page 0" write failed
     int64_t                      last_check; // uptime of the last motion-path check
     uint8_t                      followup_checks; // extra delayed checks still pending
     uint8_t                      check_trigger; // trigger of the pending check_work
