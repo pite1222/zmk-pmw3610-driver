@@ -616,6 +616,21 @@ static void sc_cpi_after_terminal_failure(void) {
     expect(direction_ok(1600), n, "previous CPI kept");
 }
 
+/* Codex follow-up review, finding 1 */
+static void sc_sleep_with_page_unknown(void) {
+    const char *n = "soft-off, page stuck";
+    boot(0x86);
+    run_until(1000);
+    S.fail_page0_restore = 3;
+    usb_event();
+    run_until(sim_now + 310);
+    expect(data0.page_unknown, n, "all page-0 restore attempts failed");
+    activity(ZMK_ACTIVITY_SLEEP);
+    sim_pm0(&sim_dev0, PM_DEVICE_ACTION_SUSPEND);
+    expect(S.page == 0 && (S.page0[PMW3610_REG_PERFORMANCE] & 0xF0) == 0, n,
+           "force-awake released before soft-off");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     sim_verbose = argc > 1;
@@ -637,6 +652,7 @@ int main(int argc, char **argv) {
     sc_res_step_unverified();
     sc_sleep_after_failed_step();
     sc_cpi_after_terminal_failure();
+    sc_sleep_with_page_unknown();
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures,
            failures == 1 ? "" : "s");
     return failures != 0;

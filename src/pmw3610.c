@@ -360,7 +360,10 @@ static int pmw3610_set_performance(const struct device *dev, bool enabled) {
         struct pixart_data *data = dev->data;
         uint8_t value;
         k_mutex_lock(&data->lock, K_FOREVER);
-        err = pmw3610_read_reg(dev, PMW3610_REG_PERFORMANCE, &value);
+        err = pmw3610_ensure_page0(dev);
+        if (!err) {
+            err = pmw3610_read_reg(dev, PMW3610_REG_PERFORMANCE, &value);
+        }
         if (err) {
             k_mutex_unlock(&data->lock);
             LOG_ERR("Can't read ref-performance %d", err);
