@@ -94,6 +94,16 @@ config PMW3610_ALT_REST3_SAMPLE_TIME_MS
     help
       Default REST2 mode sample period in millisecond.
 
+config PMW3610_ALT_RESET_RECOVERY
+  bool "Detect a sensor-only reset and re-initialize the sensor"
+  default y
+  help
+    Reads back page-0 config registers (and RES_STEP after USB / wake events)
+    and re-runs the init sequence with the last CPI if the sensor was reset
+    while the MCU kept running. Checks run at most once per second during
+    motion, and after USB connection changes and wake from idle; nothing runs
+    on a timer while the ball is still.
+
 module = PMW3610_ALT
 module-str = PMW3610_ALT
 source "${ZEPHYR_BASE}/subsys/logging/Kconfig.template.log_config"

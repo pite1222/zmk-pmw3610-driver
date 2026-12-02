@@ -35,6 +35,24 @@ struct pixart_data {
     bool                         ready; // whether init is finished successfully
     int                          err; // error code during async init
     bool                         suspended; // PM suspended: don't re-arm the motion IRQ
+
+    struct k_mutex               lock; // serializes multi-transfer SPI sequences
+    struct k_work_delayable      check_work; // reset check after USB / wake events
+    uint16_t                     cpi; // last requested CPI, re-applied on (re)init
+    bool                         perf_enabled; // last requested force-awake state
+    uint8_t                      res_step; // RES_STEP value last written
+    bool                         res_step_verified; // RES_STEP read-back matched at init
+    uint8_t                      baseline[3]; // page-0 config regs read back after init
+    bool                         baseline_valid;
+    int64_t                      last_check; // uptime of the last motion-path check
+    uint8_t                      followup_checks; // extra delayed checks still pending
+    uint8_t                      check_trigger; // trigger of the pending check_work
+    bool                         gave_up; // recovery budget exhausted: checks paused
+    bool                         recovering; // re-init after a detected sensor reset
+    uint8_t                      recover_reason;
+    uint8_t                      recover_trigger;
+    uint8_t                      recover_attempts;
+    int64_t                      recover_times[3]; // uptimes of the latest recoveries
 };
 
 // device config data structure

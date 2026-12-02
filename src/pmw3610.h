@@ -59,6 +59,9 @@ extern "C" {
 #define PMW3610_REG_LSR_CONTROL 0x9F
 #define PMW3610_REG_SPI_PAGE1 0xFF
 
+/* RES_STEP's address within page 1 (0x85 above is only used with the write bit) */
+#define PMW3610_REG_RES_STEP_PAGE1 0x05
+
 /* Sensor identification values */
 #define PMW3610_PRODUCT_ID 0x3E
 
@@ -119,6 +122,27 @@ enum pmw3610_alt_attribute {
 	PMW3610_ALT_ATTR_REST3_SAMPLE_TIME,
 
 };
+
+/** @brief Events passed to pmw3610_alt_recovery_notify(). */
+enum pmw3610_alt_recovery_event {
+	/** Page-0 config registers lost their values; the sensor was re-initialized. */
+	PMW3610_ALT_RECOVERY_RESET,
+	/** Only RES_STEP differed from the value written; the sensor was re-initialized. */
+	PMW3610_ALT_RECOVERY_RES_STEP,
+	/** Re-initialization failed or the retry budget ran out; checks paused. */
+	PMW3610_ALT_RECOVERY_FAILED,
+};
+
+/** @brief What started the check that found the problem. */
+enum pmw3610_alt_recovery_trigger {
+	PMW3610_ALT_TRIGGER_MOTION,
+	PMW3610_ALT_TRIGGER_USB,
+	PMW3610_ALT_TRIGGER_WAKE,
+	PMW3610_ALT_TRIGGER_INIT,
+};
+
+/** @brief Weak hook, called from the system workqueue. Override to report recoveries. */
+void pmw3610_alt_recovery_notify(int event, int trigger);
 
 #ifdef __cplusplus
 }
